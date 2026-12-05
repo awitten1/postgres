@@ -95,6 +95,137 @@ ExecHash(PlanState *pstate)
 }
 
 /* ----------------------------------------------------------------
+ *		ExecHashPipelined
+ *
+ *		ExecProcNode implementation for a Hash node feeding a symmetric
+ *		hash join.  Unlike MultiExecHash, which drains the entire child in
+ *		one call, this is an ordinary Volcano iterator: each call pulls one
+ *		tuple from the child, inserts it into this node's hash table, and
+ *		returns it so the parent join can probe the *other* side's table.
+ *
+ *		The tuple's hash value is left in node->sym_hashvalue (valid only if
+ *		node->sym_hashvalid) so the parent need not recompute it.
+ *
+ *		The parent must create node->hashtable before the first call (see
+ *		ExecHashTableCreateSymmetric) and must not call again after we
+ *		return NULL, unless it rescans us first.
+ * ----------------------------------------------------------------
+ */
+/*
+ * Count newly allocated bucket-array entries in a symmetric hash table's
+ * spaceUsed.  MultiExecPrivateHash counts the whole array once, after its
+ * build; a pipelined table never "finishes" building (and may be abandoned
+ * early under a LIMIT), so we count the array as it's allocated instead.
+ */
+static void
+ExecHashSymmetricAccountBuckets(HashJoinTable hashtable, int nnewbuckets)
+{
+	hashtable->spaceUsed += nnewbuckets * sizeof(HashJoinTuple);
+	if (hashtable->spaceUsed > hashtable->spacePeak)
+		hashtable->spacePeak = hashtable->spaceUsed;
+}
+
+static TupleTableSlot *
+ExecHashPipelined(PlanState *pstate)
+{
+	HashState  *node = castNode(HashState, pstate);
+	HashJoinTable hashtable = node->hashtable;
+	ExprContext *econtext = node->ps.ps_ExprContext;
+	TupleTableSlot *slot;
+
+	CHECK_FOR_INTERRUPTS();
+
+	Assert(hashtable != NULL);
+	Assert(hashtable->nbatch == 1);
+
+	slot = ExecProcNode(outerPlanState(node));
+
+	if (TupIsNull(slot))
+	{
+		node->sym_hashvalid = false;
+		return NULL;
+	}
+
+	/* Hash keys reference our child's output as OUTER_VAR, as in a build. */
+	econtext->ecxt_outertuple = slot;
+	node->sym_hashvalid = ExecHashGetHashValue(hashtable, econtext,
+											   node->hashkeys,
+											   node->sym_is_outer,
+											   hashtable->keepNulls,
+											   &node->sym_hashvalue);
+
+	/*
+	 * A tuple with a NULL join key can never match (inner join, strict
+	 * operators), so there is no point storing it.  The parent also skips
+	 * probing with it.
+	 */
+	if (node->sym_hashvalid && node->sym_insert)
+	{
+		ExecHashTableInsert(hashtable, slot, node->sym_hashvalue);
+		hashtable->totalTuples += 1;
+		hashtable->partialTuples = hashtable->totalTuples;
+
+		/*
+		 * MultiExecPrivateHash only resizes the bucket array once, after the
+		 * build.  We are probed while still building, so grow it as soon as
+		 * ExecHashTableInsert decides more buckets are needed; otherwise
+		 * chains would grow without bound.  nbuckets_optimal doubles each
+		 * time, so the total rehashing work stays linear.
+		 */
+		if (hashtable->nbuckets != hashtable->nbuckets_optimal)
+		{
+			int			oldnbuckets = hashtable->nbuckets;
+
+			ExecHashIncreaseNumBuckets(hashtable);
+			ExecHashSymmetricAccountBuckets(hashtable,
+											hashtable->nbuckets - oldnbuckets);
+		}
+	}
+
+	return slot;
+}
+
+/* ----------------------------------------------------------------
+ *		ExecHashTableCreateSymmetric
+ *
+ *		Create a hash table for one side of a symmetric hash join.
+ *
+ *		A symmetric hash join can't spill to disk: each arriving tuple is
+ *		probed immediately against everything the other side has produced so
+ *		far, so all of it must stay in memory.  We therefore force a single
+ *		batch and disable batch growth, which means the table may exceed
+ *		hash_mem (work_mem * hash_mem_multiplier).
+ * ----------------------------------------------------------------
+ */
+HashJoinTable
+ExecHashTableCreateSymmetric(HashState *state,
+							 List *hashOperators,
+							 List *hashCollations)
+{
+	Hash	   *node = castNode(Hash, state->ps.plan);
+	HashJoinTable hashtable;
+
+	Assert(node->symmetric);
+	Assert(state->parallel_state == NULL);
+	Assert(!OidIsValid(node->skewTable));
+
+	/* keepNulls = false: only inner joins are supported */
+	hashtable = ExecHashTableCreate(state, hashOperators, hashCollations,
+									false);
+
+	hashtable->nbatch = 1;
+	hashtable->nbatch_original = 1;
+	hashtable->nbatch_outstart = 1;
+	hashtable->growEnabled = false;
+	hashtable->skewEnabled = false;
+
+	/* the bucket array is allocated now, so count it now */
+	ExecHashSymmetricAccountBuckets(hashtable, hashtable->nbuckets);
+
+	return hashtable;
+}
+
+/* ----------------------------------------------------------------
  *		MultiExecHash
  *
  *		build hash table for hashjoin, doing partitioning if more
@@ -370,9 +501,13 @@ ExecInitHash(Hash *node, EState *estate, int eflags)
 	hashstate = makeNode(HashState);
 	hashstate->ps.plan = (Plan *) node;
 	hashstate->ps.state = estate;
-	hashstate->ps.ExecProcNode = ExecHash;
+	hashstate->ps.ExecProcNode = node->symmetric ? ExecHashPipelined : ExecHash;
 	hashstate->hashtable = NULL;
 	hashstate->hashkeys = NIL;	/* will be set by parent HashJoin */
+	hashstate->sym_is_outer = node->symmetric_outer;
+	hashstate->sym_insert = true;
+	hashstate->sym_hashvalid = false;
+	hashstate->sym_hashvalue = 0;
 
 	/*
 	 * Miscellaneous initialization
@@ -392,6 +527,16 @@ ExecInitHash(Hash *node, EState *estate, int eflags)
 	 */
 	ExecInitResultTupleSlotTL(&hashstate->ps, &TTSOpsMinimalTuple);
 	hashstate->ps.ps_ProjInfo = NULL;
+
+	/*
+	 * In pipelined mode we pass our child's slots straight through to the
+	 * parent (like Limit does), so advertise the child's slot type rather
+	 * than that of our own, unused, result slot.
+	 */
+	if (node->symmetric)
+		hashstate->ps.resultops =
+			ExecGetResultSlotOps(outerPlanState(hashstate),
+								 &hashstate->ps.resultopsfixed);
 
 	/*
 	 * initialize child expressions
@@ -2015,6 +2160,79 @@ ExecScanHashBucket(HashJoinState *hjstate,
 	/*
 	 * no match
 	 */
+	return false;
+}
+
+/*
+ * ExecScanHashBucketSymmetric
+ *		scan a hash bucket for matches to the current probe tuple, in either
+ *		direction, for a symmetric hash join
+ *
+ * This is ExecScanHashBucket generalized to two tables.  If the probe tuple
+ * came from the inner side (hjstate->hj_SymProbeFromInner), it must be in
+ * econtext->ecxt_innertuple and we scan the table of *outer* tuples, putting
+ * each candidate into econtext->ecxt_outertuple.  Otherwise the roles are
+ * reversed, exactly as in an ordinary hash join.  Either way the hash
+ * clauses see the outer tuple as OUTER_VAR and the inner one as INNER_VAR,
+ * so they can be evaluated unchanged.
+ *
+ * hj_CurHashValue and hj_CurBucketNo must identify the bucket to scan, and
+ * hj_CurTuple must be NULL to start at the head of the bucket; on success it
+ * is left pointing at the match, so the next call resumes after it.
+ */
+bool
+ExecScanHashBucketSymmetric(HashJoinState *hjstate,
+							ExprContext *econtext)
+{
+	ExprState  *hjclauses = hjstate->hashclauses;
+	uint32		hashvalue = hjstate->hj_CurHashValue;
+	HashJoinTuple hashTuple = hjstate->hj_CurTuple;
+	HashJoinTable hashtable;
+	TupleTableSlot *storeSlot;
+
+	if (hjstate->hj_SymProbeFromInner)
+	{
+		hashtable = hjstate->hj_OuterHashTable;
+		storeSlot = hjstate->hj_OuterHashTupleSlot;
+	}
+	else
+	{
+		hashtable = hjstate->hj_HashTable;
+		storeSlot = hjstate->hj_HashTupleSlot;
+	}
+
+	/* skew buckets are never used in symmetric mode */
+	Assert(!hashtable->skewEnabled);
+
+	if (hashTuple != NULL)
+		hashTuple = hashTuple->next.unshared;
+	else
+		hashTuple = hashtable->buckets.unshared[hjstate->hj_CurBucketNo];
+
+	while (hashTuple != NULL)
+	{
+		if (hashTuple->hashvalue == hashvalue)
+		{
+			TupleTableSlot *stored;
+
+			stored = ExecStoreMinimalTuple(HJTUPLE_MINTUPLE(hashTuple),
+										   storeSlot,
+										   false);	/* do not pfree */
+			if (hjstate->hj_SymProbeFromInner)
+				econtext->ecxt_outertuple = stored;
+			else
+				econtext->ecxt_innertuple = stored;
+
+			if (ExecQualAndReset(hjclauses, econtext))
+			{
+				hjstate->hj_CurTuple = hashTuple;
+				return true;
+			}
+		}
+
+		hashTuple = hashTuple->next.unshared;
+	}
+
 	return false;
 }
 

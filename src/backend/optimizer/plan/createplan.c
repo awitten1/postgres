@@ -4765,14 +4765,25 @@ create_hashjoin_plan(PlannerInfo *root,
 	ListCell   *lc;
 
 	/*
+	 * Should this be executed as a symmetric (pipelined) hash join?  That's
+	 * decided here rather than by a separate path type with its own costing:
+	 * the planner picks a hash join using the ordinary cost model, and we
+	 * merely build it differently.  Only non-parallel inner joins qualify.
+	 */
+	bool		symmetric = enable_symmetric_hashjoin &&
+		best_path->jpath.jointype == JOIN_INNER &&
+		!best_path->jpath.path.parallel_aware;
+
+	/*
 	 * HashJoin can project, so we don't have to demand exact tlists from the
 	 * inputs.  However, it's best to request a small tlist from the inner
 	 * side, so that we aren't storing more data than necessary.  Likewise, if
 	 * we anticipate batching, request a small tlist from the outer side so
-	 * that we don't put extra data in the outer batch files.
+	 * that we don't put extra data in the outer batch files.  A symmetric
+	 * hash join stores outer tuples in a hash table too.
 	 */
 	outer_plan = create_plan_recurse(root, best_path->jpath.outerjoinpath,
-									 (best_path->num_batches > 1) ? CP_SMALL_TLIST : 0);
+									 (symmetric || best_path->num_batches > 1) ? CP_SMALL_TLIST : 0);
 
 	inner_plan = create_plan_recurse(root, best_path->jpath.innerjoinpath,
 									 CP_SMALL_TLIST);
@@ -4828,9 +4839,10 @@ create_hashjoin_plan(PlannerInfo *root,
 	 * skew optimization.  (Note: in principle we could do skew optimization
 	 * with multiple join clauses, but we'd have to be able to determine the
 	 * most common combinations of outer values, which we don't currently have
-	 * enough stats for.)
+	 * enough stats for.)  Symmetric hash joins never batch, so skew
+	 * optimization doesn't apply to them.
 	 */
-	if (list_length(hashclauses) == 1)
+	if (list_length(hashclauses) == 1 && !symmetric)
 	{
 		OpExpr	   *clause = (OpExpr *) linitial(hashclauses);
 		Node	   *node;
@@ -4899,6 +4911,29 @@ create_hashjoin_plan(PlannerInfo *root,
 		hash_plan->rows_total = best_path->inner_rows_total;
 	}
 
+	/*
+	 * For a symmetric hash join, put a second, pipelined Hash node over the
+	 * outer input too, hashing the outer join keys.  Neither Hash node blocks
+	 * in this mode, so show their startup cost as that of their input.
+	 */
+	if (symmetric)
+	{
+		Hash	   *outer_hash_plan;
+
+		hash_plan->symmetric = true;
+		hash_plan->plan.startup_cost = inner_plan->startup_cost;
+
+		outer_hash_plan = make_hash(outer_plan,
+									copyObject(outer_hashkeys),
+									InvalidOid,
+									InvalidAttrNumber,
+									false);
+		copy_plan_costsize(&outer_hash_plan->plan, outer_plan);
+		outer_hash_plan->symmetric = true;
+		outer_hash_plan->symmetric_outer = true;
+		outer_plan = (Plan *) outer_hash_plan;
+	}
+
 	join_plan = make_hashjoin(tlist,
 							  joinclauses,
 							  otherclauses,
@@ -4910,6 +4945,7 @@ create_hashjoin_plan(PlannerInfo *root,
 							  (Plan *) hash_plan,
 							  best_path->jpath.jointype,
 							  best_path->jpath.inner_unique);
+	join_plan->symmetric = symmetric;
 
 	copy_generic_path_info(&join_plan->join.plan, &best_path->jpath.path);
 

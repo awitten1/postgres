@@ -901,6 +901,17 @@ struct config_bool ConfigureNamesBool[] =
 		NULL, NULL, NULL
 	},
 	{
+		{"enable_symmetric_hashjoin", PGC_USERSET, QUERY_TUNING_METHOD,
+			gettext_noop("Executes eligible hash joins as symmetric (pipelined) hash joins."),
+			gettext_noop("Applies to non-parallel inner hash joins. Both inputs are "
+						 "kept in memory, without spilling to disk."),
+			GUC_EXPLAIN
+		},
+		&enable_symmetric_hashjoin,
+		false,
+		NULL, NULL, NULL
+	},
+	{
 		{"enable_gathermerge", PGC_USERSET, QUERY_TUNING_METHOD,
 			gettext_noop("Enables the planner's use of gather merge plans."),
 			NULL,

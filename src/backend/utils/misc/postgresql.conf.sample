@@ -411,6 +411,7 @@
 #enable_presorted_aggregate = on
 #enable_seqscan = on
 #enable_sort = on
+#enable_symmetric_hashjoin = off
 #enable_tidscan = on
 #enable_group_by_reordering = on
 

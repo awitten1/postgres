@@ -871,6 +871,13 @@ typedef struct HashJoin
 	 * perform lookups in the hashtable over the inner plan.
 	 */
 	List	   *hashkeys;
+
+	/*
+	 * Symmetric (pipelined) hash join: both children are Hash nodes running
+	 * in pipelined mode, and tuples from either side probe the other side's
+	 * hash table as they arrive.  See nodeHashjoin.c.
+	 */
+	bool		symmetric;
 } HashJoin;
 
 /* ----------------
@@ -1208,6 +1215,14 @@ typedef struct Hash
 	bool		skewInherit;	/* is outer join rel an inheritance tree? */
 	/* all other info is in the parent HashJoin node */
 	Cardinality rows_total;		/* estimate total rows if parallel_aware */
+
+	/*
+	 * Pipelined mode, used by symmetric hash join: instead of building the
+	 * whole table in one MultiExecProcNode() call, each ExecProcNode() call
+	 * pulls one tuple from the child, inserts it, and returns it upward.
+	 */
+	bool		symmetric;
+	bool		symmetric_outer;	/* hashing the join's outer side? */
 } Hash;
 
 /* ----------------

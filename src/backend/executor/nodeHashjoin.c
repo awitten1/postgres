@@ -183,6 +183,14 @@
 #define HJ_FILL_INNER_TUPLES	5
 #define HJ_NEED_NEW_BATCH		6
 
+/*
+ * States of the ExecSymHashJoin (symmetric hash join) state machine
+ */
+#define SHJ_CREATE_HASHTABLES	1
+#define SHJ_NEED_NEW_TUPLE		2
+#define SHJ_SCAN_BUCKET			3
+#define SHJ_DONE				4
+
 /* Returns true if doing null-fill on outer relation */
 #define HJ_FILL_OUTER(hjstate)	((hjstate)->hj_NullInnerTupleSlot != NULL)
 /* Returns true if doing null-fill on inner relation */
@@ -701,6 +709,214 @@ ExecParallelHashJoin(PlanState *pstate)
 }
 
 /* ----------------------------------------------------------------
+ *		ExecSymHashJoin
+ *
+ *		Symmetric (pipelined) hash join, for inner joins only.
+ *
+ *		An ordinary hash join first drains its inner input into a hash table
+ *		(a blocking "pipeline breaker") and only then streams the outer input
+ *		past it.  Here both children are Hash nodes in pipelined mode, each
+ *		owning a hash table of the tuples it has produced so far.  We
+ *		alternately pull a tuple from each side; the Hash node inserts it into
+ *		its own table and hands it up, and we probe the *other* side's table
+ *		with it, returning matches immediately.  So results can be produced
+ *		before either input has been fully read.
+ *
+ *		Each matching pair is found exactly once: by whichever of its two
+ *		tuples arrives second, since at that point the first is already in
+ *		its table, whereas when the first arrived the second had not.
+ *
+ *		The price is memory: both inputs are kept in memory (no batching),
+ *		rather than just the inner one.
+ * ----------------------------------------------------------------
+ */
+static TupleTableSlot *			/* return: a tuple or NULL */
+ExecSymHashJoin(PlanState *pstate)
+{
+	HashJoinState *node = castNode(HashJoinState, pstate);
+	HashState  *outerHash = castNode(HashState, outerPlanState(node));
+	HashState  *innerHash = castNode(HashState, innerPlanState(node));
+	ExprState  *joinqual = node->js.joinqual;
+	ExprState  *otherqual = node->js.ps.qual;
+	ExprContext *econtext = node->js.ps.ps_ExprContext;
+
+	/*
+	 * Reset per-tuple memory context to free any expression evaluation
+	 * storage allocated in the previous tuple cycle.
+	 */
+	ResetExprContext(econtext);
+
+	for (;;)
+	{
+		CHECK_FOR_INTERRUPTS();
+
+		switch (node->hj_JoinState)
+		{
+			case SHJ_CREATE_HASHTABLES:
+
+				/*
+				 * First time through: create an empty hash table for each
+				 * side and give it to that side's Hash node.  Unlike
+				 * HJ_BUILD_HASHTABLE, no input is read here.
+				 */
+				node->hj_HashTable =
+					ExecHashTableCreateSymmetric(innerHash,
+												 node->hj_HashOperators,
+												 node->hj_Collations);
+				innerHash->hashtable = node->hj_HashTable;
+
+				node->hj_OuterHashTable =
+					ExecHashTableCreateSymmetric(outerHash,
+												 node->hj_HashOperators,
+												 node->hj_Collations);
+				outerHash->hashtable = node->hj_OuterHashTable;
+
+				innerHash->sym_insert = true;
+				outerHash->sym_insert = true;
+				node->hj_SymPullInner = false;	/* start with the outer side */
+				node->hj_SymOuterDone = false;
+				node->hj_SymInnerDone = false;
+				node->hj_JoinState = SHJ_NEED_NEW_TUPLE;
+
+				/* FALL THRU */
+
+			case SHJ_NEED_NEW_TUPLE:
+				{
+					bool		fromInner;
+					HashState  *src;
+					TupleTableSlot *slot;
+					HashJoinTable probeTable;
+					int			batchno;
+
+					if (node->hj_SymOuterDone && node->hj_SymInnerDone)
+					{
+						node->hj_JoinState = SHJ_DONE;
+						continue;
+					}
+
+					/*
+					 * Alternate between the two inputs; once one is
+					 * exhausted, keep pulling from the other.
+					 */
+					if (node->hj_SymOuterDone)
+						fromInner = true;
+					else if (node->hj_SymInnerDone)
+						fromInner = false;
+					else
+					{
+						fromInner = node->hj_SymPullInner;
+						node->hj_SymPullInner = !fromInner;
+					}
+
+					/*
+					 * Pull the next tuple.  The Hash node inserts it into its
+					 * own table and computes its hash value for us.
+					 */
+					src = fromInner ? innerHash : outerHash;
+					slot = ExecProcNode((PlanState *) src);
+
+					if (TupIsNull(slot))
+					{
+						HashJoinTable ownTable = fromInner ?
+							node->hj_HashTable : node->hj_OuterHashTable;
+
+						if (fromInner)
+							node->hj_SymInnerDone = true;
+						else
+							node->hj_SymOuterDone = true;
+
+						/*
+						 * If this side produced no joinable tuples at all, no
+						 * future tuple from the other side can match: we're
+						 * done without reading the rest of the other input.
+						 * (sym_insert was set the whole time this side was
+						 * being read, so totalTuples is accurate.)
+						 */
+						if (ownTable->totalTuples == 0)
+						{
+							node->hj_JoinState = SHJ_DONE;
+							continue;
+						}
+
+						/*
+						 * Nothing will ever probe the other side's table
+						 * again, so its Hash node can stop filling it.
+						 */
+						if (fromInner)
+							outerHash->sym_insert = false;
+						else
+							innerHash->sym_insert = false;
+						continue;
+					}
+
+					/* A NULL join key can't match anything (inner join). */
+					if (!src->sym_hashvalid)
+						continue;
+
+					/*
+					 * Set up to scan the matching bucket of the other side's
+					 * table.  The probe tuple goes in the econtext slot for
+					 * its own side, so the join quals and projection see the
+					 * outer tuple as OUTER_VAR and the inner one as INNER_VAR
+					 * whichever direction we're probing in.
+					 */
+					node->hj_SymProbeFromInner = fromInner;
+					if (fromInner)
+					{
+						econtext->ecxt_innertuple = slot;
+						probeTable = node->hj_OuterHashTable;
+					}
+					else
+					{
+						econtext->ecxt_outertuple = slot;
+						probeTable = node->hj_HashTable;
+					}
+
+					node->hj_CurHashValue = src->sym_hashvalue;
+					ExecHashGetBucketAndBatch(probeTable, src->sym_hashvalue,
+											  &node->hj_CurBucketNo, &batchno);
+					Assert(batchno == 0);
+					node->hj_CurTuple = NULL;
+					node->hj_JoinState = SHJ_SCAN_BUCKET;
+				}
+
+				/* FALL THRU */
+
+			case SHJ_SCAN_BUCKET:
+
+				/*
+				 * Return the next match for the current probe tuple, if any.
+				 * hj_CurTuple remembers our place in the bucket between calls.
+				 */
+				if (!ExecScanHashBucketSymmetric(node, econtext))
+				{
+					node->hj_JoinState = SHJ_NEED_NEW_TUPLE;
+					continue;
+				}
+
+				/* Hash clauses matched; now check the remaining quals. */
+				if (joinqual == NULL || ExecQual(joinqual, econtext))
+				{
+					if (otherqual == NULL || ExecQual(otherqual, econtext))
+						return ExecProject(node->js.ps.ps_ProjInfo);
+					else
+						InstrCountFiltered2(node, 1);
+				}
+				else
+					InstrCountFiltered1(node, 1);
+				break;
+
+			case SHJ_DONE:
+				return NULL;
+
+			default:
+				elog(ERROR, "unrecognized symmetric hashjoin state: %d",
+					 (int) node->hj_JoinState);
+		}
+	}
+}
+
+/* ----------------------------------------------------------------
  *		ExecInitHashJoin
  *
  *		Init routine for HashJoin node.
@@ -731,8 +947,29 @@ ExecInitHashJoin(HashJoin *node, EState *estate, int eflags)
 	 * where this function may be replaced with a parallel version, if we
 	 * managed to launch a parallel query.
 	 */
-	hjstate->js.ps.ExecProcNode = ExecHashJoin;
+	hjstate->js.ps.ExecProcNode = node->symmetric ? ExecSymHashJoin : ExecHashJoin;
 	hjstate->js.jointype = node->join.jointype;
+
+	if (node->symmetric)
+	{
+		/* the planner only generates these cases; see create_hashjoin_plan */
+		if (node->join.jointype != JOIN_INNER ||
+			!IsA(outerPlan(node), Hash) ||
+			!IsA(innerPlan(node), Hash) ||
+			node->join.plan.parallel_aware)
+			elog(ERROR, "unsupported symmetric hash join");
+
+		/*
+		 * Outer (and inner) tuples reach our expressions in two different
+		 * kinds of slot: the child's own slot when it's the probe tuple, and
+		 * a MinimalTuple slot when it comes out of a hash table.  Tell
+		 * expression compilation not to assume a fixed slot type.
+		 */
+		hjstate->js.ps.outeropsset = true;
+		hjstate->js.ps.outeropsfixed = false;
+		hjstate->js.ps.inneropsset = true;
+		hjstate->js.ps.inneropsfixed = false;
+	}
 
 	/*
 	 * Miscellaneous initialization
@@ -817,6 +1054,20 @@ ExecInitHashJoin(HashJoin *node, EState *estate, int eflags)
 	}
 
 	/*
+	 * In symmetric mode the Hash nodes do return tuples, so rather than rely
+	 * on the voodoo above, give each side's stored tuples a slot of its own.
+	 */
+	hjstate->hj_OuterHashTable = NULL;
+	hjstate->hj_OuterHashTupleSlot = NULL;
+	if (node->symmetric)
+	{
+		hjstate->hj_HashTupleSlot =
+			ExecInitExtraTupleSlot(estate, innerDesc, &TTSOpsMinimalTuple);
+		hjstate->hj_OuterHashTupleSlot =
+			ExecInitExtraTupleSlot(estate, outerDesc, &TTSOpsMinimalTuple);
+	}
+
+	/*
 	 * initialize child expressions
 	 */
 	hjstate->js.ps.qual =
@@ -842,9 +1093,14 @@ ExecInitHashJoin(HashJoin *node, EState *estate, int eflags)
 	hjstate->hj_HashOperators = node->hashoperators;
 	hjstate->hj_Collations = node->hashcollations;
 
-	hjstate->hj_JoinState = HJ_BUILD_HASHTABLE;
+	hjstate->hj_JoinState = node->symmetric ? SHJ_CREATE_HASHTABLES : HJ_BUILD_HASHTABLE;
 	hjstate->hj_MatchedOuter = false;
 	hjstate->hj_OuterNotEmpty = false;
+
+	hjstate->hj_SymPullInner = false;
+	hjstate->hj_SymOuterDone = false;
+	hjstate->hj_SymInnerDone = false;
+	hjstate->hj_SymProbeFromInner = false;
 
 	return hjstate;
 }
@@ -865,6 +1121,11 @@ ExecEndHashJoin(HashJoinState *node)
 	{
 		ExecHashTableDestroy(node->hj_HashTable);
 		node->hj_HashTable = NULL;
+	}
+	if (node->hj_OuterHashTable)
+	{
+		ExecHashTableDestroy(node->hj_OuterHashTable);
+		node->hj_OuterHashTable = NULL;
 	}
 
 	/*
@@ -1390,12 +1651,72 @@ ExecHashJoinGetSavedTuple(HashJoinState *hjstate,
 	return tupleSlot;
 }
 
+/*
+ * Release one side's hash table in a symmetric hash join, first saving its
+ * statistics for EXPLAIN ANALYZE (as ExecReScanHashJoin does).
+ */
+static void
+ExecSymHashJoinDestroyTable(HashState *hashNode, HashJoinTable *table)
+{
+	if (*table == NULL)
+		return;
+
+	Assert(hashNode->hashtable == *table);
+	if (hashNode->ps.instrument && !hashNode->hinstrument)
+		hashNode->hinstrument = (HashInstrumentation *)
+			palloc0(sizeof(HashInstrumentation));
+	if (hashNode->hinstrument)
+		ExecHashAccumInstrumentation(hashNode->hinstrument, *table);
+	hashNode->hashtable = NULL;
+
+	ExecHashTableDestroy(*table);
+	*table = NULL;
+}
+
+/*
+ * Rescan a symmetric hash join.  Both tables hold only whatever part of the
+ * inputs we happened to read, so unlike the ordinary case there's nothing
+ * reusable: throw both away and start over.
+ */
+static void
+ExecReScanSymHashJoin(HashJoinState *node)
+{
+	HashState  *outerHash = castNode(HashState, outerPlanState(node));
+	HashState  *innerHash = castNode(HashState, innerPlanState(node));
+
+	ExecSymHashJoinDestroyTable(innerHash, &node->hj_HashTable);
+	ExecSymHashJoinDestroyTable(outerHash, &node->hj_OuterHashTable);
+
+	node->hj_JoinState = SHJ_CREATE_HASHTABLES;
+	node->hj_CurHashValue = 0;
+	node->hj_CurBucketNo = 0;
+	node->hj_CurTuple = NULL;
+	node->hj_SymPullInner = false;
+	node->hj_SymOuterDone = false;
+	node->hj_SymInnerDone = false;
+	node->hj_SymProbeFromInner = false;
+
+	/*
+	 * if chgParam of subnode is not null then plan will be re-scanned by
+	 * first ExecProcNode.
+	 */
+	if (outerHash->ps.chgParam == NULL)
+		ExecReScan((PlanState *) outerHash);
+	if (innerHash->ps.chgParam == NULL)
+		ExecReScan((PlanState *) innerHash);
+}
 
 void
 ExecReScanHashJoin(HashJoinState *node)
 {
 	PlanState  *outerPlan = outerPlanState(node);
 	PlanState  *innerPlan = innerPlanState(node);
+
+	if (castNode(HashJoin, node->js.ps.plan)->symmetric)
+	{
+		ExecReScanSymHashJoin(node);
+		return;
+	}
 
 	/*
 	 * In a multi-batch join, we currently have to do rescans the hard way,

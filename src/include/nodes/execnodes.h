@@ -2208,6 +2208,19 @@ typedef struct HashJoinState
 	int			hj_JoinState;
 	bool		hj_MatchedOuter;
 	bool		hj_OuterNotEmpty;
+
+	/*
+	 * Symmetric hash join state.  hj_HashTable holds inner tuples (as usual)
+	 * and hj_OuterHashTable holds outer tuples.  hj_CurHashValue,
+	 * hj_CurBucketNo and hj_CurTuple are reused as the bucket-scan cursor,
+	 * pointing into whichever table the current tuple is probing.
+	 */
+	HashJoinTable hj_OuterHashTable;
+	TupleTableSlot *hj_OuterHashTupleSlot;	/* holds stored outer tuples */
+	bool		hj_SymPullInner;	/* pull from inner side next? */
+	bool		hj_SymOuterDone;	/* outer input exhausted? */
+	bool		hj_SymInnerDone;	/* inner input exhausted? */
+	bool		hj_SymProbeFromInner;	/* current probe tuple is inner? */
 } HashJoinState;
 
 
@@ -2766,6 +2779,19 @@ typedef struct HashState
 
 	/* Parallel hash state. */
 	struct ParallelHashJoinState *parallel_state;
+
+	/*
+	 * Pipelined (symmetric hash join) mode.  After each ExecProcNode() call
+	 * that returns a tuple, sym_hashvalue/sym_hashvalid describe that tuple,
+	 * so the parent join can probe the other side's table without hashing it
+	 * again.  sym_hashvalid is false if a NULL join key means it can't match.
+	 * sym_insert can be cleared by the parent once the other input is
+	 * exhausted, since nothing will ever probe this table again.
+	 */
+	bool		sym_is_outer;	/* hashing the join's outer input? */
+	bool		sym_insert;		/* insert returned tuples into hashtable? */
+	bool		sym_hashvalid;
+	uint32		sym_hashvalue;
 } HashState;
 
 /* ----------------

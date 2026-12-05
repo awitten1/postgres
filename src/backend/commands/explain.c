@@ -1441,8 +1441,16 @@ ExplainNode(PlanState *planstate, List *ancestors,
 			sname = "Merge Join";
 			break;
 		case T_HashJoin:
-			pname = "Hash";		/* "Join" gets added by jointype switch */
-			sname = "Hash Join";
+			if (((HashJoin *) plan)->symmetric)
+			{
+				pname = "Symmetric Hash";	/* "Join" gets added below */
+				sname = "Symmetric Hash Join";
+			}
+			else
+			{
+				pname = "Hash";		/* "Join" gets added by jointype switch */
+				sname = "Hash Join";
+			}
 			break;
 		case T_SeqScan:
 			pname = sname = "Seq Scan";
@@ -1617,7 +1625,10 @@ ExplainNode(PlanState *planstate, List *ancestors,
 			pname = sname = "Limit";
 			break;
 		case T_Hash:
-			pname = sname = "Hash";
+			if (((Hash *) plan)->symmetric)
+				pname = sname = "Pipelined Hash";
+			else
+				pname = sname = "Hash";
 			break;
 		default:
 			pname = sname = "???";

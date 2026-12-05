@@ -54,6 +54,11 @@ extern void ExecHashGetBucketAndBatch(HashJoinTable hashtable,
 									  int *bucketno,
 									  int *batchno);
 extern bool ExecScanHashBucket(HashJoinState *hjstate, ExprContext *econtext);
+extern HashJoinTable ExecHashTableCreateSymmetric(HashState *state,
+												  List *hashOperators,
+												  List *hashCollations);
+extern bool ExecScanHashBucketSymmetric(HashJoinState *hjstate,
+										ExprContext *econtext);
 extern bool ExecParallelScanHashBucket(HashJoinState *hjstate, ExprContext *econtext);
 extern void ExecPrepHashTableForUnmatched(HashJoinState *hjstate);
 extern bool ExecParallelPrepHashTableForUnmatched(HashJoinState *hjstate);
